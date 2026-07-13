@@ -21,8 +21,11 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 import zipfile
+from collections import defaultdict, deque
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
@@ -72,6 +75,46 @@ ANSI_RE = re.compile(rb"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
 class Task:
     symbol: str
     analysis_date: date
+
+
+class BatchInterrupted(Exception):
+    """Raised inside a worker when the batch is stopping."""
+
+
+@dataclass
+class BatchProgress:
+    total: int
+    completed: int
+    started_at: float
+    succeeded: int = 0
+    failed: int = 0
+    skipped: int = 0
+
+    def __post_init__(self) -> None:
+        self._lock = threading.Lock()
+
+    def write(self, message: str, *, error: bool = False) -> None:
+        with self._lock:
+            print(message, file=sys.stderr if error else sys.stdout)
+
+    def record(self, status: str) -> None:
+        with self._lock:
+            if status == "succeeded":
+                self.succeeded += 1
+                self.completed += 1
+            elif status == "failed":
+                self.failed += 1
+            elif status == "skipped":
+                self.skipped += 1
+            else:
+                raise ValueError(f"未知任务状态: {status}")
+            show_progress(
+                self.completed,
+                self.total,
+                self.succeeded,
+                self.failed,
+                self.started_at,
+            )
 
 
 def parse_month(value: str) -> tuple[int, int]:
@@ -138,13 +181,8 @@ def terminate_process(process: subprocess.Popen[bytes]) -> None:
             os.killpg(process.pid, signal.SIGKILL)
 
 
-def run_cli(
-    task: Task,
-    tradingagents_dir: Path,
-    report_dir: Path,
-    log_path: Path,
-    timeout_seconds: int,
-) -> None:
+def child_environment(state_dir: Path) -> dict[str, str]:
+    """Build CLI environment with process-safe state isolated per symbol."""
     env = os.environ.copy()
     env.setdefault("TRADINGAGENTS_LLM_PROVIDER", "deepseek")
     env.setdefault("TRADINGAGENTS_QUICK_THINK_LLM", "deepseek-v4-flash")
@@ -153,6 +191,27 @@ def run_cli(
     env.setdefault("TRADINGAGENTS_MAX_DEBATE_ROUNDS", "1")
     env.setdefault("TRADINGAGENTS_MAX_RISK_ROUNDS", "1")
     env.setdefault("TRADINGAGENTS_LLM_MAX_RETRIES", "5")
+
+    # These paths must not be inherited from a shared .env when workers run in
+    # parallel. A symbol keeps one state directory so its monthly memory remains
+    # chronological, while different symbols never share SQLite or log files.
+    env["TRADINGAGENTS_MEMORY_LOG_PATH"] = str(state_dir / "memory" / "trading_memory.md")
+    env["TRADINGAGENTS_CACHE_DIR"] = str(state_dir / "cache")
+    env["TRADINGAGENTS_RESULTS_DIR"] = str(state_dir / "results")
+    return env
+
+
+def run_cli(
+    task: Task,
+    tradingagents_dir: Path,
+    report_dir: Path,
+    log_path: Path,
+    timeout_seconds: int,
+    state_dir: Path,
+    stop_event: threading.Event,
+) -> None:
+    state_dir.mkdir(parents=True, exist_ok=True)
+    env = child_environment(state_dir)
 
     master_fd, slave_fd = pty.openpty()
     process = subprocess.Popen(
@@ -182,6 +241,8 @@ def run_cli(
     try:
         with log_path.open("w", encoding="utf-8") as log:
             while True:
+                if stop_event.is_set():
+                    raise BatchInterrupted("批处理收到停止信号")
                 if time.monotonic() - started_at > timeout_seconds:
                     raise TimeoutError(f"CLI 超过 {timeout_seconds} 秒仍未完成")
                 ready, _, _ = select.select([master_fd], [], [], 1.0)
@@ -284,6 +345,36 @@ def task_paths(task: Task, output_dir: Path) -> tuple[Path, Path, Path, Path]:
     return report_dir, archive_path, log_path, uploaded_marker
 
 
+def state_dir_for(symbol: str, output_dir: Path) -> Path:
+    safe_symbol = re.sub(r"[^A-Z0-9.^=_-]", "_", symbol.upper())
+    return output_dir / "state" / safe_symbol
+
+
+def select_pending_tasks(tasks: list[Task], output_dir: Path, max_tasks: int | None) -> list[Task]:
+    """Select unfinished work round-robin so small batches can use all workers."""
+    queues: dict[str, deque[Task]] = defaultdict(deque)
+    for task in tasks:
+        if not task_paths(task, output_dir)[3].is_file():
+            queues[task.symbol].append(task)
+
+    selected: list[Task] = []
+    while queues and (max_tasks is None or len(selected) < max_tasks):
+        for symbol in list(queues):
+            selected.append(queues[symbol].popleft())
+            if not queues[symbol]:
+                del queues[symbol]
+            if max_tasks is not None and len(selected) >= max_tasks:
+                break
+    return selected
+
+
+def group_tasks_by_symbol(tasks: list[Task]) -> dict[str, list[Task]]:
+    groups: dict[str, list[Task]] = defaultdict(list)
+    for task in tasks:
+        groups[task.symbol].append(task)
+    return dict(groups)
+
+
 def show_status(tasks: list[Task], output_dir: Path) -> None:
     uploaded = local_only = 0
     for task in tasks:
@@ -337,11 +428,101 @@ def parse_args() -> argparse.Namespace:
         help="只处理指定股票，逗号分隔；默认处理股票池全部股票",
     )
     parser.add_argument("--max-tasks", type=int, help="最多处理多少个未完成任务，便于小批验证")
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=1,
+        help="并发股票数；同一股票的月份仍串行，默认 1",
+    )
     parser.add_argument("--timeout", type=int, default=7200, help="单次 CLI 超时秒数，默认 7200")
     parser.add_argument("--dry-run", action="store_true", help="只打印任务，不执行分析和上传")
     parser.add_argument("--status", action="store_true", help="显示总体进度后退出")
     parser.add_argument("--upload-only", action="store_true", help="只上传已有报告，不运行缺失分析")
     return parser.parse_args()
+
+
+def process_task(
+    task: Task,
+    sequence: int,
+    selected_total: int,
+    args: argparse.Namespace,
+    progress: BatchProgress,
+    stop_event: threading.Event,
+) -> str:
+    report_dir, archive_path, log_path, uploaded_marker = task_paths(task, args.output_dir)
+    label = f"[{sequence}/{selected_total}] {task.symbol} {task.analysis_date.isoformat()}"
+
+    if stop_event.is_set():
+        raise BatchInterrupted("批处理收到停止信号")
+    if uploaded_marker.is_file():
+        progress.write(f"{label} 跳过：已上传")
+        return "skipped"
+
+    try:
+        trader_report = report_dir / "3_trading" / "trader.md"
+        if not trader_report.is_file():
+            if args.upload_only:
+                progress.write(f"{label} 跳过：本地报告不存在")
+                return "skipped"
+            progress.write(f"{label} 开始分析")
+            run_cli(
+                task,
+                args.tradingagents_dir,
+                report_dir,
+                log_path,
+                args.timeout,
+                state_dir_for(task.symbol, args.output_dir),
+                stop_event,
+            )
+        else:
+            progress.write(f"{label} 复用已有报告")
+
+        if stop_event.is_set():
+            raise BatchInterrupted("批处理收到停止信号")
+        make_archive(report_dir, archive_path)
+        response = upload_report(task, archive_path, args.api_base, args.ingest_key)
+        uploaded_marker.write_text(
+            json.dumps(
+                {
+                    "uploaded_at": datetime.now().astimezone().isoformat(),
+                    "api_base": args.api_base,
+                    "response": response,
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        progress.write(f"{label} 完成，report_id={response.get('id')}")
+        return "succeeded"
+    except BatchInterrupted:
+        raise
+    except Exception as exc:
+        progress.write(f"{label} 失败: {exc}", error=True)
+        return "failed"
+
+
+def process_symbol_tasks(
+    tasks: list[Task],
+    sequence_by_task: dict[Task, int],
+    selected_total: int,
+    args: argparse.Namespace,
+    progress: BatchProgress,
+    stop_event: threading.Event,
+) -> None:
+    """Process one symbol chronologically within a single worker."""
+    for task in tasks:
+        if stop_event.is_set():
+            return
+        status = process_task(
+            task,
+            sequence_by_task[task],
+            selected_total,
+            args,
+            progress,
+            stop_event,
+        )
+        progress.record(status)
 
 
 def main() -> int:
@@ -354,6 +535,8 @@ def main() -> int:
         raise ValueError("start-month 不能晚于 end-month")
     if args.max_tasks is not None and args.max_tasks <= 0:
         raise ValueError("max-tasks 必须大于 0")
+    if args.workers <= 0:
+        raise ValueError("workers 必须大于 0")
     if shutil.which("uv") is None:
         raise RuntimeError("未找到 uv 命令")
     if shutil.which("curl") is None:
@@ -378,61 +561,63 @@ def main() -> int:
             print(task.symbol, task.analysis_date.isoformat())
         return 0
 
-    initially_uploaded = sum(
-        task_paths(task, args.output_dir)[3].is_file() for task in tasks
+    initially_uploaded = sum(task_paths(task, args.output_dir)[3].is_file() for task in tasks)
+    pending = select_pending_tasks(tasks, args.output_dir, args.max_tasks)
+    progress = BatchProgress(len(tasks), initially_uploaded, time.monotonic())
+    show_progress(
+        progress.completed,
+        progress.total,
+        progress.succeeded,
+        progress.failed,
+        progress.started_at,
     )
-    processed = succeeded = failed = skipped = 0
-    completed = initially_uploaded
-    started_at = time.monotonic()
-    show_progress(completed, len(tasks), succeeded, failed, started_at)
-    for task in tasks:
-        report_dir, archive_path, log_path, uploaded_marker = task_paths(
-            task, args.output_dir
+    if not pending:
+        print("没有待处理任务")
+        return 0
+
+    groups = group_tasks_by_symbol(pending)
+    effective_workers = min(args.workers, len(groups))
+    print(f"本次任务数: {len(pending)}，股票组数: {len(groups)}，并发 worker: {effective_workers}")
+    sequence_by_task = {task: index for index, task in enumerate(pending, start=1)}
+    stop_event = threading.Event()
+    executor = ThreadPoolExecutor(
+        max_workers=effective_workers,
+        thread_name_prefix="tradingagents-batch",
+    )
+    futures = [
+        executor.submit(
+            process_symbol_tasks,
+            symbol_tasks,
+            sequence_by_task,
+            len(pending),
+            args,
+            progress,
+            stop_event,
         )
+        for symbol_tasks in groups.values()
+    ]
+    interrupted = False
+    try:
+        for future in as_completed(futures):
+            future.result()
+    except KeyboardInterrupt:
+        interrupted = True
+        stop_event.set()
+        progress.write("收到中断信号，正在停止运行中的 CLI...", error=True)
+        for future in futures:
+            future.cancel()
+    finally:
+        executor.shutdown(wait=True, cancel_futures=True)
 
-        if uploaded_marker.is_file():
-            skipped += 1
-            continue
-        if args.max_tasks is not None and processed >= args.max_tasks:
-            break
-        processed += 1
-        label = f"[{processed}] {task.symbol} {task.analysis_date.isoformat()}"
-        try:
-            trader_report = report_dir / "3_trading" / "trader.md"
-            if not trader_report.is_file():
-                if args.upload_only:
-                    print(f"{label} 跳过：本地报告不存在")
-                    skipped += 1
-                    continue
-                print(f"{label} 开始分析")
-                run_cli(task, args.tradingagents_dir, report_dir, log_path, args.timeout)
-            else:
-                print(f"{label} 复用已有报告")
-
-            make_archive(report_dir, archive_path)
-            response = upload_report(task, archive_path, args.api_base, args.ingest_key)
-            uploaded_marker.write_text(
-                json.dumps(
-                    {
-                        "uploaded_at": datetime.now().astimezone().isoformat(),
-                        "api_base": args.api_base,
-                        "response": response,
-                    },
-                    ensure_ascii=False,
-                    indent=2,
-                ),
-                encoding="utf-8",
-            )
-            succeeded += 1
-            completed += 1
-            print(f"{label} 完成，report_id={response.get('id')}")
-        except Exception as exc:
-            failed += 1
-            print(f"{label} 失败: {exc}", file=sys.stderr)
-        show_progress(completed, len(tasks), succeeded, failed, started_at)
-
-    print(f"批处理结束：成功 {succeeded}，失败 {failed}，已完成跳过 {skipped}")
-    return 1 if failed else 0
+    if interrupted:
+        progress.write(
+            f"批处理已中断：成功 {progress.succeeded}，失败 {progress.failed}，"
+            f"跳过 {progress.skipped}",
+            error=True,
+        )
+        return 130
+    print(f"批处理结束：成功 {progress.succeeded}，失败 {progress.failed}，跳过 {progress.skipped}")
+    return 1 if progress.failed else 0
 
 
 if __name__ == "__main__":

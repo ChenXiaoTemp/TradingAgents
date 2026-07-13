@@ -266,11 +266,23 @@ class TradingAgentsGraph:
             end = start + timedelta(days=holding_days + 7)  # buffer for weekends/holidays
             end_str = end.strftime("%Y-%m-%d")
 
-            # Normalize so the realized-return lookup hits the same instrument
-            # the analysis priced (e.g. XAUUSD -> GC=F) (#984). The benchmark is
-            # already a canonical Yahoo symbol from ``_resolve_benchmark``.
-            stock = yf.Ticker(normalize_symbol(ticker)).history(start=trade_date, end=end_str)
-            bench = yf.Ticker(benchmark).history(start=trade_date, end=end_str)
+            core_vendor = "yfinance"
+            graph_config = getattr(self, "config", None) if self is not None else None
+            if isinstance(graph_config, dict):
+                core_vendor = graph_config.get("tool_vendors", {}).get(
+                    "get_stock_data",
+                    graph_config.get("data_vendors", {}).get("core_stock_apis", "yfinance"),
+                ).split(",", 1)[0].strip()
+            if core_vendor == "tushare":
+                from tradingagents.dataflows.tushare import get_ohlcv_dataframe
+
+                stock = get_ohlcv_dataframe(ticker, trade_date, end_str).set_index("Date")
+                bench = get_ohlcv_dataframe(benchmark, trade_date, end_str).set_index("Date")
+            else:
+                # Normalize so the realized-return lookup hits the same instrument
+                # the analysis priced (e.g. XAUUSD -> GC=F) (#984).
+                stock = yf.Ticker(normalize_symbol(ticker)).history(start=trade_date, end=end_str)
+                bench = yf.Ticker(benchmark).history(start=trade_date, end=end_str)
 
             if len(stock) < 2 or len(bench) < 2:
                 return None, None, None

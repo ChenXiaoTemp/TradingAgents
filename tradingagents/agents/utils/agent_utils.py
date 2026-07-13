@@ -76,6 +76,34 @@ def _clean_identity_value(value: Any) -> str | None:
 
 
 @functools.lru_cache(maxsize=256)
+def _resolve_instrument_identity_cached(ticker: str, vendor: str) -> dict:
+    from tradingagents.dataflows.interface import route_to_vendor
+    from tradingagents.dataflows.symbol_utils import normalize_symbol
+
+    try:
+        if vendor.strip() == "yfinance":
+            info = yf.Ticker(normalize_symbol(ticker)).info or {}
+            identity = {
+                "company_name": info.get("longName") or info.get("shortName"),
+                "sector": info.get("sector"),
+                "industry": info.get("industry"),
+                "exchange": info.get("exchange"),
+                "quote_type": info.get("quoteType"),
+            }
+        else:
+            identity = route_to_vendor("get_instrument_identity", ticker)
+    except Exception as exc:  # noqa: BLE001 — fail open, never block the run
+        logger.debug("Could not resolve instrument identity for %s: %s", ticker, exc)
+        return {}
+    if not isinstance(identity, dict):
+        return {}
+    return {
+        key: cleaned
+        for key, value in identity.items()
+        if (cleaned := _clean_identity_value(value)) is not None
+    }
+
+
 def resolve_instrument_identity(ticker: str) -> dict:
     """Resolve deterministic identity metadata (company name, sector, …) for a ticker.
 
@@ -93,30 +121,14 @@ def resolve_instrument_identity(ticker: str) -> dict:
     The symbol is normalized first (e.g. ``XAUUSD`` -> ``GC=F``) so identity
     resolves for the same instrument the price path actually fetches (#983).
     """
-    from tradingagents.dataflows.symbol_utils import normalize_symbol
+    from tradingagents.dataflows.interface import get_vendor
 
-    try:
-        info = yf.Ticker(normalize_symbol(ticker)).info or {}
-    except Exception as exc:  # noqa: BLE001 — fail open, never block the run
-        logger.debug("Could not resolve instrument identity for %s: %s", ticker, exc)
-        return {}
+    vendor = get_vendor("core_stock_apis", "get_instrument_identity")
+    return _resolve_instrument_identity_cached(ticker, vendor)
 
-    identity: dict[str, str] = {}
-    company_name = _clean_identity_value(info.get("longName")) or _clean_identity_value(
-        info.get("shortName")
-    )
-    if company_name:
-        identity["company_name"] = company_name
-    for source_key, target_key in (
-        ("sector", "sector"),
-        ("industry", "industry"),
-        ("exchange", "exchange"),
-        ("quoteType", "quote_type"),
-    ):
-        value = _clean_identity_value(info.get(source_key))
-        if value:
-            identity[target_key] = value
-    return identity
+
+# Preserve the cache-control hook used by tests and long-running callers.
+resolve_instrument_identity.cache_clear = _resolve_instrument_identity_cached.cache_clear
 
 
 def build_instrument_context(
@@ -212,6 +224,3 @@ def create_msg_delete():
         return {"messages": removal_operations + [placeholder]}
 
     return delete_messages
-
-
-

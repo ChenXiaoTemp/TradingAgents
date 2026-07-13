@@ -192,6 +192,32 @@ def load_ohlcv(symbol: str, curr_date: str) -> pd.DataFrame:
     return data
 
 
+def load_configured_ohlcv(symbol: str, curr_date: str) -> pd.DataFrame:
+    """Load OHLCV from the configured core provider for deterministic consumers.
+
+    The legacy ``load_ohlcv`` remains explicitly Yahoo-backed. Verification
+    snapshots use this selector so choosing Tushare does not silently make a
+    second Yahoo request behind the configured provider.
+    """
+    config = get_config()
+    configured = config.get("tool_vendors", {}).get(
+        "get_stock_data",
+        config.get("data_vendors", {}).get("core_stock_apis", "yfinance"),
+    )
+    primary = configured.split(",", 1)[0].strip()
+    if primary == "tushare":
+        from .tushare import get_ohlcv_dataframe
+
+        end = pd.to_datetime(curr_date)
+        start = end - pd.DateOffset(years=5)
+        return get_ohlcv_dataframe(
+            symbol,
+            start.strftime("%Y-%m-%d"),
+            end.strftime("%Y-%m-%d"),
+        )
+    return load_ohlcv(symbol, curr_date)
+
+
 def filter_financials_by_date(data: pd.DataFrame, curr_date: str) -> pd.DataFrame:
     """Drop financial statement columns (fiscal period timestamps) after curr_date.
 

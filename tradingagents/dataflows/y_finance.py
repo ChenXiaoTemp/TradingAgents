@@ -15,6 +15,25 @@ from .stockstats_utils import (
 from .symbol_utils import NoMarketDataError, normalize_symbol
 
 
+def get_instrument_identity(ticker: str) -> dict[str, str]:
+    """Return normalized identity metadata for the vendor routing layer."""
+    canonical = normalize_symbol(ticker)
+    info = yf_retry(lambda: yf.Ticker(canonical).info) or {}
+    if not info:
+        raise NoMarketDataError(ticker, canonical, "no identity metadata returned")
+    return {
+        key: value
+        for key, value in {
+            "company_name": info.get("longName") or info.get("shortName"),
+            "sector": info.get("sector"),
+            "industry": info.get("industry"),
+            "exchange": info.get("exchange"),
+            "quote_type": info.get("quoteType"),
+        }.items()
+        if value not in (None, "")
+    }
+
+
 def get_YFin_data_online(
     symbol: Annotated[str, "ticker symbol of the company"],
     start_date: Annotated[str, "Start date in yyyy-mm-dd format"],

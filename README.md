@@ -153,7 +153,26 @@ export MINIMAX_API_KEY=...         # MiniMax — Global (api.minimax.io)
 export MINIMAX_CN_API_KEY=...      # MiniMax — China (api.minimaxi.com)
 export OPENROUTER_API_KEY=...      # OpenRouter
 export ALPHA_VANTAGE_API_KEY=...   # Alpha Vantage
+export TUSHARE_TOKEN=...            # Tushare Pro (mainland China A-shares)
 ```
+
+Tushare is an optional, configurable data vendor for mainland A-share OHLCV,
+locally-computed technical indicators, company identity, fundamentals, and
+financial statements. It does not replace the default vendors unless selected:
+
+```python
+config["data_vendors"].update({
+    "core_stock_apis": "tushare,yfinance",
+    "technical_indicators": "tushare,yfinance",
+    "fundamental_data": "tushare,yfinance",
+    "news_data": "yfinance",
+})
+```
+
+The comma-separated values are an ordered fallback chain. The equivalent
+environment variables are `TRADINGAGENTS_CORE_STOCK_VENDOR`,
+`TRADINGAGENTS_TECHNICAL_VENDOR`, `TRADINGAGENTS_FUNDAMENTAL_VENDOR`, and
+`TRADINGAGENTS_NEWS_VENDOR`.
 
 For Azure OpenAI, copy `.env.enterprise.example` to `.env.enterprise` and fill in your credentials.
 
